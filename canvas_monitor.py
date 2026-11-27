@@ -12,9 +12,6 @@ def simulate_canvas_file_upload(file_content: str, filename: str):
     return file_content
 
 def clean_and_parse_json(raw_text: str):
-    """
-    極其強大的 JSON 提取與自動修復器，防止 LLM 輸出格式錯誤導致程式崩潰。
-    """
     clean_text = raw_text.strip()
     if clean_text.startswith("```"):
         clean_text = re.sub(r'^```[a-zA-Z]*\n', '', clean_text)
@@ -61,10 +58,6 @@ def validate_output(data):
     return data
 
 def generate_study_guide_and_quiz(lecture_text: str, user_api_key: str = None, model: str = "openrouter/free"):
-    """
-    透過 OpenRouter 的自動免費路由器，免除手動調整模型和地區限制的問題。
-    內置自動防崩潰與格式容錯。
-    """
     started = time.perf_counter()
     metadata = {"timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "requested_model": model, "temperature": 0.1,
