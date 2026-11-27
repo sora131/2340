@@ -1,6 +1,9 @@
 import streamlit as st
 import canvas_monitor as cm
 import time
+import json
+from pdf_input import extract_lecture_pdf
+from datetime import datetime, timezone
 
 st.set_page_config(page_title="Canvas LMS & Pre-Learn Hub", page_icon="🏫", layout="wide")
 
@@ -31,6 +34,8 @@ if "canvas_notes_db" not in st.session_state:
 if "selected_note_id" not in st.session_state:
     st.session_state["selected_note_id"] = st.session_state["canvas_notes_db"][0]["id"]
 
+st.session_state.setdefault("evaluation_runs", [])
+
 st.sidebar.title("⚙️ System Settings")
 
 api_key = st.sidebar.text_input(
@@ -39,6 +44,10 @@ api_key = st.sidebar.text_input(
     help="Required for AI generation. Get a key from openrouter.ai",
     key="global_openrouter_api_key_field"
 )
+
+model = st.sidebar.text_input("Model ID", value="openrouter/free")
+st.sidebar.caption("Use the same model ID for all comparisons. The free router can select different models.")
+st.caption("Research prototype: PDF or text input, external LLM, simulated LMS. No Canvas API or RAG. The initial Logic module is a pre-written example, not a test result.")
 
 discord_webhook = st.sidebar.text_input(
     "Discord Webhook URL (Optional)", 
@@ -50,7 +59,7 @@ st.sidebar.markdown("---")
 st.sidebar.info(
     "💡 **Demo Guide:**\n\n"
     "1. Enter your OpenRouter Key in the sidebar.\n"
-    "2. Go to **Professor Portal** to publish a new note.\n"
+    "2. Go to **Professor Portal** to upload a lecture PDF and publish it.\n"
     "3. Switch to **Student Portal** to instantly see the AI-generated pre-reading guide and play the Duolingo quiz!"
 )
 
@@ -67,7 +76,7 @@ with tab_admin:
     with st.form("publish_note_form"):
         admin_course = st.selectbox(
             "Select Course", 
-            ["Discrete Mathematics (MA2185)", "Operating Systems (CS3001)", "Linear Algebra (MA1101)"],
+            ["AI: Past, Present and Future (GE2340)", "Discrete Mathematics (MA2185)", "Operating Systems (CS3001)", "Linear Algebra (MA1101)"],
             key="admin_course_selectbox"
         )
         admin_title = st.text_input(
@@ -75,32 +84,45 @@ with tab_admin:
             value="Lecture 5: Matrix Multiplication & Applications", 
             key="admin_lecture_title_field"
         )
-        admin_content = st.text_area(
-            "Lecture Notes Content (Paste Plain Text)",
-            value="""Lecture 5: Matrix Multiplication
-In this lecture, we learn how to multiply matrices.
-A matrix A of size m x n can be multiplied with a matrix B of size n x p.
-The resulting matrix C will be of size m x p.
-Each element c_ij is calculated by taking the dot product of the i-th row of A and the j-th column of B.
-Rule: The number of columns in the first matrix MUST equal the number of rows in the second matrix, otherwise multiplication is undefined.
-Real-world application: Computer graphics transformations and neural network weights.""",
-            height=180,
-            key="admin_lecture_content_field"
-        )
+        input_mode = st.radio("Lecture source", ["Upload PDF", "Paste text"])
+        uploaded_pdf = st.file_uploader("Lecture slides (PDF)", type=["pdf"])
+        st.caption("PDF is used in Upload PDF mode only. Selectable text is extracted locally; on generation it is sent to the external AI provider. Images, diagrams and some equations may not be captured. No OCR.")
+        pasted_content = st.text_area("Lecture Notes Content (used in Paste text mode)", height=180)
         submit_btn = st.form_submit_button("📤 Publish Lecture Note & Generate Study Path")
 
     if submit_btn:
-        if not api_key:
+        admin_content = pasted_content
+        source_info = {"input_mode": input_mode}
+        source_error = None
+        if input_mode == "Upload PDF":
+            if uploaded_pdf is None:
+                source_error = "Please upload a lecture PDF."
+            else:
+                try:
+                    admin_content, pdf_info = extract_lecture_pdf(uploaded_pdf.getvalue())
+                    source_info.update(pdf_info)
+                    source_info["filename"] = uploaded_pdf.name
+                    st.info(f"Read {pdf_info['pdf_pages']} PDF pages ({len(admin_content):,} characters).")
+                    if pdf_info["pages_without_text"]:
+                        st.warning(f"Pages without extractable text: {pdf_info['pages_without_text']}. Their visual content is not included.")
+                    with st.expander("Preview extracted lecture text"):
+                        st.text(admin_content)
+                except ValueError as exc:
+                    source_error = str(exc)
+        if source_error:
+            st.error(source_error)
+        elif not api_key:
             st.error("⚠️ Please provide your OpenRouter API Key in the sidebar before publishing!")
         elif not admin_content.strip():
             st.warning("⚠️ Lecture content cannot be empty!")
         else:
-            with st.status("🔔 [Canvas Event Triggered] Processing newly published note...", expanded=True) as status:
-                st.write("1. 📡 Canvas LMS: New file published to Course Content database...")
+            with st.status("Processing lecture material...", expanded=True) as status:
+                st.write("1. Reading lecture text...")
                 time.sleep(0.5)
 
                 st.write("2. 🤖 AI Pipeline: Analyzing text & generating Duolingo study path via OpenRouter...")
-                ai_result = cm.generate_study_guide_and_quiz(admin_content, user_api_key=api_key)
+                ai_result = cm.generate_study_guide_and_quiz(admin_content, user_api_key=api_key, model=model)
+                st.session_state["evaluation_runs"].append({"title": admin_title, "course": admin_course, "source_text": admin_content, "source_info": source_info, "result": ai_result})
                 
                 if "error" in ai_result:
                     status.update(label="❌ AI Pipeline Failed!", state="error")
@@ -108,7 +130,9 @@ Real-world application: Computer graphics transformations and neural network wei
                 else:
                     st.write("3. 📲 Webhook: Dispatching instant student alert notification...")
                     if discord_webhook:
-                        cm.send_push_notification(admin_course, admin_title, discord_webhook)
+                        notification_ok = cm.send_push_notification(admin_course, admin_title, discord_webhook)
+                        if not notification_ok:
+                            st.warning("Generation succeeded, but the notification failed.")
                     time.sleep(0.3)
                     
                     new_id = len(st.session_state["canvas_notes_db"]) + 1
@@ -117,7 +141,9 @@ Real-world application: Computer graphics transformations and neural network wei
                         "course": admin_course,
                         "title": admin_title,
                         "content": admin_content,
-                        "timestamp": "Just now",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "metadata": ai_result.get("metadata", {}),
+                        "source_info": source_info,
                         "study_guide": ai_result.get("study_guide", []),
                         "quiz": ai_result.get("quiz", [])
                     }
@@ -132,13 +158,13 @@ Real-world application: Computer graphics transformations and neural network wei
                     st.success("🎉 Note is now LIVE! Switch to the **Student Portal** tab to play.")
 
     st.markdown("---")
-    st.subheader("📚 Published Modules in Canvas")
+    st.subheader("📚 Published Modules (simulated LMS)")
     for note in st.session_state["canvas_notes_db"]:
         st.write(f"📁 **[{note['course']}]** {note['title']} *(Published: {note['timestamp']})*")
 
 with tab_student:
     st.header("🦉 Pre-Learn & Duolingo Post-Test Path")
-    st.caption("You are logged in as **Student**. Pre-learn key concepts before lecture to earn XP!")
+    st.caption("Student view (demo; no authentication). Pre-learn key concepts before lecture.")
 
     notes_db = st.session_state["canvas_notes_db"]
 
@@ -234,3 +260,13 @@ with tab_student:
                 st.balloons()
         else:
             st.write("*(No quiz available for this module)*")
+
+
+st.markdown("---")
+st.subheader("Evaluation evidence")
+st.caption("Download after testing. Includes source text, generated answers, failures, model and elapsed time. No API key or webhook is exported. Save before closing the session.")
+if st.session_state["evaluation_runs"]:
+    st.download_button("Download all test runs (JSON)",
+        data=json.dumps(st.session_state["evaluation_runs"], ensure_ascii=False, indent=2),
+        file_name="evaluation_runs.json", mime="application/json")
+    st.write(f"Recorded attempts: {len(st.session_state['evaluation_runs'])}")
